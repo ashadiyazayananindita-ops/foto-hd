@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.view.View
+import android.view.WindowManager
 import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,7 +24,10 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.*
+import org.tensorflow.lite.Interpreter
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.concurrent.thread
 import kotlin.math.max
 import kotlin.math.min
@@ -36,6 +40,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var bar: ProgressBar
     private lateinit var preview: ImageView
     private lateinit var shareBtn: Button
+    private lateinit var aiMode: Spinner
     private lateinit var photoScale: Spinner
     private lateinit var photoFormat: Spinner
     private lateinit var sharp: SeekBar
@@ -45,8 +50,11 @@ class MainActivity : ComponentActivity() {
     private lateinit var hevc: Switch
 
     private var lastUri: Uri? = null
+    private var lastInfo = ""
     private var busy = false
+    private var interp: Interpreter? = null
     private val main = Handler(Looper.getMainLooper())
+    private val AI_MAX_PIXELS = 1_200_000L
 
     private val pickPhotos = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) {
         if (it.isNotEmpty()) processPhotos(it)
@@ -59,6 +67,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(40), dp(16), dp(24))
@@ -70,21 +79,25 @@ class MainActivity : ComponentActivity() {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, items)
         }
 
-        root.addView(label("HD Enhancer 2.0", 26f))
+        root.addView(label("HD Enhancer 3.0 (AI)", 26f))
 
         // ----- FOTO -----
         root.addView(label("FOTO", 18f))
+        root.addView(label("Mode"))
+        aiMode = spinner(listOf("Biasa (cepat)", "AI ESRGAN (lebih detail, lambat)"))
+        aiMode.setSelection(1); root.addView(aiMode)
         root.addView(label("Pembesaran"))
         photoScale = spinner(listOf("2x", "3x", "4x")); root.addView(photoScale)
-        root.addView(label("Ketajaman"))
-        sharp = SeekBar(this).apply { max = 100; progress = 50 }; root.addView(sharp)
-        colorFix = Switch(this).apply { text = "Perbaiki warna otomatis"; isChecked = true }; root.addView(colorFix)
+        root.addView(label("Ketajaman (hanya mode Biasa)"))
+        sharp = SeekBar(this).apply { max = 100; progress = 30 }; root.addView(sharp)
+        colorFix = Switch(this).apply { text = "Perbaiki warna otomatis"; isChecked = false }; root.addView(colorFix)
         root.addView(label("Format hasil"))
         photoFormat = spinner(listOf("JPG", "PNG")); root.addView(photoFormat)
         root.addView(Button(this).apply {
             text = "Pilih Foto (bisa banyak)"
             setOnClickListener { if (!busy) pickPhotos.launch("image/*") }
         })
+        root.addView(label("Mode AI maksimal untuk foto sekitar 1,2 MP (contoh 1280x900). Foto lebih besar otomatis memakai mode Biasa."))
 
         // ----- VIDEO -----
         root.addView(label("VIDEO", 18f))
@@ -117,6 +130,11 @@ class MainActivity : ComponentActivity() {
         setContentView(ScrollView(this).apply { addView(root) })
     }
 
+    override fun onDestroy() {
+        interp?.close()
+        super.onDestroy()
+    }
+
     private fun say(t: String) { main.post { status.text = t } }
     private fun showBar(indeterminate: Boolean) {
         busy = true; bar.isIndeterminate = indeterminate; bar.progress = 0; bar.visibility = View.VISIBLE
@@ -138,44 +156,59 @@ class MainActivity : ComponentActivity() {
     private fun processPhotos(uris: List<Uri>) {
         if (busy) return
         val scale = photoScale.selectedItemPosition + 2
-        val amount = sharp.progress / 100f
+        val amount = sharp.progress / 40f
         val fix = colorFix.isChecked
         val png = photoFormat.selectedItemPosition == 1
+        val ai = aiMode.selectedItemPosition == 1
         showBar(true)
         thread {
             var ok = 0
             uris.forEachIndexed { i, uri ->
-                say("Memproses foto ${i + 1} dari ${uris.size}…")
+                val tag = "Foto ${i + 1}/${uris.size}"
+                say("$tag…")
                 try {
-                    enhancePhoto(uri, scale, amount, fix, png)
+                    enhancePhoto(uri, scale, amount, fix, png, ai, tag)
                     ok++
                 } catch (e: Throwable) {
-                    say("Foto ${i + 1} gagal: ${e.message}")
-                    Thread.sleep(1500)
+                    say("$tag gagal: ${e.message}")
+                    Thread.sleep(2500)
                 }
             }
-            say("Selesai ✔ $ok dari ${uris.size} foto tersimpan di Pictures/HD")
+            say("Selesai ✔ $ok dari ${uris.size} foto tersimpan di Pictures/HD\n$lastInfo")
             main.post { hideBar() }
         }
     }
 
-    private fun enhancePhoto(uri: Uri, scale: Int, amount: Float, fix: Boolean, png: Boolean) {
+    private fun enhancePhoto(uri: Uri, scale: Int, amount: Float, fix: Boolean, png: Boolean, ai: Boolean, tag: String) {
         val src = contentResolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it) }
             ?: throw IllegalStateException("foto tidak bisa dibaca")
-        val s = min(scale.toDouble(), sqrt(24_000_000.0 / (src.width.toDouble() * src.height)))
-        val factor = if (s < 1.05) 1.0 else s
-        val tw = (src.width * factor).toInt()
-        val th = (src.height * factor).toInt()
-        var cur = src
-        if (factor > 1.0) {
-            while (cur.width * 2 < tw) {
-                cur = Bitmap.createScaledBitmap(cur, cur.width * 2, cur.height * 2, true)
+
+        var cur: Bitmap
+        var usedAi = false
+        var note = ""
+        if (ai && src.width.toLong() * src.height <= AI_MAX_PIXELS) {
+            val big = aiUpscale(src) { p -> say("$tag — AI $p%") }
+            cur = if (scale == 4) big
+            else Bitmap.createScaledBitmap(big, src.width * scale, src.height * scale, true)
+            usedAi = true
+        } else {
+            if (ai) note = " (terlalu besar untuk AI, dipakai mode Biasa)"
+            val s = min(scale.toDouble(), sqrt(24_000_000.0 / (src.width.toDouble() * src.height)))
+            val factor = if (s < 1.05) 1.0 else s
+            val tw = (src.width * factor).toInt()
+            val th = (src.height * factor).toInt()
+            cur = src
+            if (factor > 1.0) {
+                while (cur.width * 2 < tw) {
+                    cur = Bitmap.createScaledBitmap(cur, cur.width * 2, cur.height * 2, true)
+                }
+                cur = Bitmap.createScaledBitmap(cur, tw, th, true)
             }
-            cur = Bitmap.createScaledBitmap(cur, tw, th, true)
         }
         if (fix) cur = fixColor(cur)
-        val out = if (amount > 0f) sharpen(cur, amount) else cur
+        val out = if (!usedAi && amount > 0f) sharpen(cur, amount) else cur
         lastUri = saveImage(out, png)
+        lastInfo = "${src.width}x${src.height} → ${out.width}x${out.height}" + (if (usedAi) " (AI)" else "") + note
 
         val pv = 1024f / max(out.width, out.height)
         val small = if (pv < 1f)
@@ -184,6 +217,97 @@ class MainActivity : ComponentActivity() {
         main.post { preview.setImageBitmap(small); shareBtn.visibility = View.VISIBLE }
     }
 
+    // ---------- AI (ESRGAN TFLite) ----------
+    private fun getInterp(): Interpreter {
+        interp?.let { return it }
+        val bytes = try {
+            assets.open("ESRGAN.tflite").use { it.readBytes() }
+        } catch (e: Exception) {
+            throw IllegalStateException("model AI tidak ada di APK")
+        }
+        val buf = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
+        buf.put(bytes)
+        buf.rewind()
+        val ip = Interpreter(buf, Interpreter.Options().apply { setNumThreads(4) })
+        interp = ip
+        return ip
+    }
+
+    private fun aiUpscale(src: Bitmap, onProgress: (Int) -> Unit): Bitmap {
+        val ip = getInterp()
+        var inShape = ip.getInputTensor(0).shape()
+        if (inShape[1] < 16) {
+            ip.resizeInput(0, intArrayOf(1, 64, 64, 3))
+            ip.allocateTensors()
+            inShape = ip.getInputTensor(0).shape()
+        }
+        val t = inShape[1]
+        val ot = ip.getOutputTensor(0).shape()[1]
+        val sc = max(1, ot / t)
+
+        val w = src.width
+        val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val out = Bitmap.createBitmap(w * sc, h * sc, Bitmap.Config.ARGB_8888)
+
+        val inBuf = ByteBuffer.allocateDirect(t * t * 3 * 4).order(ByteOrder.nativeOrder())
+        val outBuf = ByteBuffer.allocateDirect(ot * ot * 3 * 4).order(ByteOrder.nativeOrder())
+        val inArr = FloatArray(t * t * 3)
+        val outArr = FloatArray(ot * ot * 3)
+
+        val pad = 4
+        val step = t - 2 * pad
+        val rows = (h + step - 1) / step
+        var rowIdx = 0
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                var k = 0
+                for (ty in 0 until t) {
+                    val sy = (y - pad + ty).coerceIn(0, h - 1)
+                    for (tx in 0 until t) {
+                        val sx = (x - pad + tx).coerceIn(0, w - 1)
+                        val p = px[sy * w + sx]
+                        inArr[k++] = ((p shr 16) and 0xFF).toFloat()
+                        inArr[k++] = ((p shr 8) and 0xFF).toFloat()
+                        inArr[k++] = (p and 0xFF).toFloat()
+                    }
+                }
+                inBuf.rewind()
+                inBuf.asFloatBuffer().put(inArr)
+                inBuf.rewind()
+                outBuf.rewind()
+                ip.run(inBuf, outBuf)
+                outBuf.rewind()
+                outBuf.asFloatBuffer().get(outArr)
+
+                val cw = min(step, w - x) * sc
+                val ch = min(step, h - y) * sc
+                val tilePx = IntArray(cw * ch)
+                for (oy in 0 until ch) {
+                    val ry = pad * sc + oy
+                    for (ox in 0 until cw) {
+                        val rx = pad * sc + ox
+                        val i = (ry * ot + rx) * 3
+                        val r = outArr[i].toInt().coerceIn(0, 255)
+                        val g = outArr[i + 1].toInt().coerceIn(0, 255)
+                        val b = outArr[i + 2].toInt().coerceIn(0, 255)
+                        tilePx[oy * cw + ox] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    }
+                }
+                out.setPixels(tilePx, 0, cw, x * sc, y * sc, cw, ch)
+                x += step
+            }
+            y += step
+            rowIdx++
+            onProgress(min(100, rowIdx * 100 / rows))
+        }
+        return out
+    }
+
+    // ---------- Pengolahan biasa ----------
     private fun fixColor(src: Bitmap): Bitmap {
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val cm = ColorMatrix()
@@ -202,7 +326,6 @@ class MainActivity : ComponentActivity() {
         return out
     }
 
-    // sharpen 3x3 per baris (hemat memori)
     private fun sharpen(src: Bitmap, amount: Float): Bitmap {
         val w = src.width
         val h = src.height
