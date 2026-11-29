@@ -11,6 +11,17 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - name: Download AI model
+        run: |
+          mkdir -p app/src/main/assets
+          if [ ! -f app/src/main/assets/ESRGAN.tflite ]; then
+            (curl -L -f -o esrgan.tar.gz "https://www.kaggle.com/models/kaggle/esrgan-tf2/TfLite/esrgan-tf2/1/download/" \
+              && mkdir -p esrgan && tar -xzf esrgan.tar.gz -C esrgan \
+              && cp "$(find esrgan -name '*.tflite' | head -n 1)" app/src/main/assets/ESRGAN.tflite) \
+            || curl -L -f -o app/src/main/assets/ESRGAN.tflite "https://tfhub.dev/captain-pool/lite-model/esrgan-tf2/1?lite-format=tflite"
+          fi
+          ls -la app/src/main/assets
+          test "$(stat -c%s app/src/main/assets/ESRGAN.tflite)" -gt 1000000
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
